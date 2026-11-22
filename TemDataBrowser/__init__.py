@@ -525,6 +525,9 @@ def create_app(argv=None, qsettings=None):
     app.add_view(imageioView(app))
     app.add_view(TemView(app))
 
+    from .fft_plugin import FFTPlugIn
+    app.add_plugin(FFTPlugIn(app))
+
     if qsettings is None:
         qsettings = QtCore.QSettings("TemDataBrowser", "TemDataBrowser")
     app._qsettings = qsettings
