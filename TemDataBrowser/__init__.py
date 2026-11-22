@@ -32,6 +32,68 @@ pg.setConfigOption('imageAxisOrder', 'row-major')
 _TIMESTAMP_RE = re.compile(r'^\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} ')
 _VALUE_KEY = '_value'
 
+_SPATIAL_UNIT_SCALES = {
+    'm': (1.0, 'm', 'm'),
+    'mm': (1e-3, 'm', 'mm'),
+    'um': (1e-6, 'm', 'um'),
+    'µm': (1e-6, 'm', 'um'),
+    'μm': (1e-6, 'm', 'um'),
+    '[u_m]': (1e-6, 'm', 'um'),
+    'u_m': (1e-6, 'm', 'um'),
+    'nm': (1e-9, 'm', 'nm'),
+    '[n_m]': (1e-9, 'm', 'nm'),
+    'n_m': (1e-9, 'm', 'nm'),
+    'A': (1e-10, 'm', 'A'),
+    'Ang': (1e-10, 'm', 'A'),
+    'Å': (1e-10, 'm', 'A'),
+    'pm': (1e-12, 'm', 'pm'),
+}
+
+
+def _apply_image_calibration(imview, plt, pixel_size=None, pixel_unit=None, allow_custom_unit=False):
+    """Apply pixel scale transform and axis labels to a PyQtGraph ImageView + PlotItem.
+
+    Returns ((xscale, yscale), reported_unit) in matching units.
+    """
+    if pixel_size is None:
+        xscale = yscale = 1.0
+    elif isinstance(pixel_size, (tuple, list, np.ndarray)):
+        if len(pixel_size) == 1:
+            xscale = yscale = float(pixel_size[0])
+        elif len(pixel_size) >= 2:
+            xscale = float(pixel_size[0])
+            yscale = float(pixel_size[1])
+        else:
+            xscale = yscale = 1.0
+    else:
+        xscale = yscale = float(pixel_size)
+
+    unit_str = str(pixel_unit).strip() if pixel_unit is not None else ''
+    if unit_str in _SPATIAL_UNIT_SCALES:
+        unit_scale, axis_unit, reported_unit = _SPATIAL_UNIT_SCALES[unit_str]
+    elif allow_custom_unit and unit_str:
+        unit_scale = 1.0
+        axis_unit = unit_str
+        reported_unit = unit_str
+    else:
+        unit_scale = 1.0
+        xscale = 1.0
+        yscale = 1.0
+        axis_unit = 'pixels'
+        reported_unit = 'pixels'
+
+    img = imview.getImageItem()
+    tr = QtGui.QTransform()
+    img.setTransform(tr.scale(xscale * unit_scale, yscale * unit_scale))
+
+    p1_bottom = plt.getAxis('bottom')
+    p1_bottom.setLabel('X', units=axis_unit)
+    p1_left = plt.getAxis('left')
+    p1_left.setLabel('Y', units=axis_unit)
+
+    plt.autoRange()
+    return (xscale, yscale), reported_unit
+
 
 def _parse_fei_value(raw):
     raw = raw.strip()
@@ -129,6 +191,9 @@ class _AsyncFileLoader(QtCore.QObject):
         self._closed = False
         self._loaded.connect(self._deliver, QtCore.Qt.ConnectionType.QueuedConnection)
 
+    def cancel_pending(self):
+        self._gen += 1
+
     def close(self):
         self._closed = True
         self._gen += 1
@@ -190,8 +255,8 @@ def _read_tem_file(fname):
     elif data.ndim > 4:
         print(f'{data.ndim}-D data files are not supported.')
 
-    xscale = file['pixelSize'][-2]
-    yscale = file['pixelSize'][-1]
+    xscale = float(file['pixelSize'][-2])
+    yscale = float(file['pixelSize'][-1])
     pixel_unit = file['pixelUnit'][-1]
     return data, xscale, yscale, pixel_unit
 
@@ -201,6 +266,8 @@ class imageioView(DataBrowserView):
 
     # This name is used in the GUI for the DataBrowser
     name = 'Image viewer (imageio)'
+
+    read_file = staticmethod(iio.imread)
 
     def __init__(self, databrowser):
         super().__init__(databrowser)
@@ -228,7 +295,12 @@ class imageioView(DataBrowserView):
     def on_change_data_filename(self, fname):
         # A new file has been selected by the user, load asynchronously and display it
         self.databrowser.ui.statusbar.showMessage(f'Loading {Path(fname).name}...')
-        self._loader.load(fname, iio.imread)
+        self._loader.load(fname, self.read_file)
+
+    def apply_loaded_data(self, fname, data):
+        """Apply already-read image data on the GUI thread (cancels pending async loads)."""
+        self._loader.cancel_pending()
+        self._on_load_success(fname, data)
 
     def _on_load_success(self, fname, data):
         self.data = np.asarray(data)
@@ -254,9 +326,13 @@ class TemView(DataBrowserView):
     # This name is used in the GUI for the DataBrowser
     name = 'TEM data viewer'
 
+    read_file = staticmethod(_read_tem_file)
+
     def __init__(self, databrowser):
         super().__init__(databrowser)
         self.data = None
+        self.pixel_size = None
+        self.pixel_unit = None
         self._loader = _AsyncFileLoader(
             self._on_load_success,
             self._on_load_error,
@@ -286,41 +362,24 @@ class TemView(DataBrowserView):
         """ A new file has been selected by the user, load asynchronously and display it """
         print(f'Loading {fname}...')
         self.databrowser.ui.statusbar.showMessage(f'Loading {Path(fname).name}...')
-        self._loader.load(fname, _read_tem_file)
+        self._loader.load(fname, self.read_file)
+
+    def apply_loaded_data(self, fname, payload):
+        """Apply already-read TEM payload on the GUI thread (cancels pending async loads)."""
+        self._loader.cancel_pending()
+        self._on_load_success(fname, payload)
 
     def _on_load_success(self, fname, payload):
-        data, xscale, yscale, pixel_unit = payload
+        data, xscale, yscale, raw_unit = payload
         self.data = data
         self.imview.setImage(self.data)
-        img = self.imview.getImageItem()
-
-        if pixel_unit in ('um', 'µm', '[u_m]', 'u_m'):
-            unit_scale = 1e-6
-            unit = 'm'
-        elif pixel_unit in ('m',):
-            unit_scale = 1
-            unit = 'm'
-        elif pixel_unit in ('nm', '[n_m]', 'n_m'):
-            unit_scale = 1e-9
-            unit = 'm'
-        elif pixel_unit in ('A', 'Ang', 'Å'):
-            unit_scale = 1e-10
-            unit = 'm'
-        else:
-            unit_scale = 1
-            xscale = 1
-            yscale = 1
-            unit = 'pixels'
-        tr = QtGui.QTransform()
-        img.setTransform(tr.scale(xscale * unit_scale, yscale * unit_scale))
-
-        # Set the labels
-        p1_bottom = self.plt.getAxis('bottom')
-        p1_bottom.setLabel('X', units=unit)
-        p1_left = self.plt.getAxis('left')
-        p1_left.setLabel('Y', units=unit)
-
-        self.plt.autoRange()
+        self.pixel_size, self.pixel_unit = _apply_image_calibration(
+            self.imview,
+            self.plt,
+            pixel_size=(xscale, yscale),
+            pixel_unit=raw_unit,
+            allow_custom_unit=False,
+        )
         self.databrowser.ui.statusbar.showMessage(f'Loaded {Path(fname).name}', 3000)
 
     def _on_load_error(self, fname, err):
@@ -329,6 +388,68 @@ class TemView(DataBrowserView):
         self.databrowser.ui.statusbar.showMessage(
             f'failed to load {fname}:\n{err}'
         )
+
+
+class ArrayImageView(DataBrowserView):
+    """Viewer for in-memory 2D/3D numpy arrays and decoded images (e.g. from MCP tools)."""
+
+    name = 'In-memory image viewer'
+
+    def __init__(self, databrowser):
+        super().__init__(databrowser)
+        self.data = None
+        self.title = ''
+        self.pixel_size = None
+        self.pixel_unit = None
+
+    def setup(self):
+        self.plt = pg.PlotItem(labels={'bottom': ('X', ''), 'left': ('Y', '')})
+        self.ui = self.imview = pg.ImageView(view=self.plt)
+        self.imview.ui.roiBtn.hide()
+        self.imview.ui.menuBtn.hide()
+
+    def is_file_supported(self, fname):
+        # Never hijack normal file clicks in the DataBrowser file tree
+        return False
+
+    def set_array(self, data, title='', pixel_size=None, pixel_unit=None):
+        """Display a 2D grayscale, 2D RGB/RGBA, or 3D grayscale stack numpy array."""
+        arr = np.asarray(data)
+        if np.iscomplexobj(arr):
+            raise ValueError(
+                'Complex arrays cannot be displayed directly; pass magnitude or phase.'
+            )
+
+        # Squeeze leading/extra singular dimensions while keeping at least 2D
+        if arr.ndim > 3 or (arr.ndim == 3 and arr.shape[-1] not in (3, 4)):
+            squeezed = np.squeeze(arr)
+            if squeezed.ndim >= 2:
+                arr = squeezed
+
+        if arr.ndim not in (2, 3):
+            raise ValueError(
+                f'Expected a 2D or 3D image array, got shape {arr.shape} ({arr.ndim}D).'
+            )
+
+        self.data = arr
+        self.title = title or ''
+
+        # Explicitly tell PyQtGraph whether 3D data is color (H, W, 3|4) or stack (N, H, W)
+        if arr.ndim == 3 and arr.shape[-1] in (3, 4):
+            self.imview.setImage(arr, axes={'y': 0, 'x': 1, 'c': 2})
+        elif arr.ndim == 3:
+            self.imview.setImage(arr, axes={'t': 0, 'y': 1, 'x': 2})
+        else:
+            self.imview.setImage(arr, axes={'y': 0, 'x': 1})
+
+        self.pixel_size, self.pixel_unit = _apply_image_calibration(
+            self.imview,
+            self.plt,
+            pixel_size=pixel_size,
+            pixel_unit=pixel_unit,
+            allow_custom_unit=True,
+        )
+        self.plt.setTitle(self.title)
 
 
 class TemMetadataView(DataBrowserView):
@@ -427,28 +548,7 @@ class TemMetadataView(DataBrowserView):
         return meta_data
 
     def on_change_data_filename(self, fname):
-        ext = Path(fname).suffix.lower()
-
-        meta_data = {'file name': str(fname)}
-        if ext in ('.dm3', '.dm4'):
-            meta_data = self.get_dm_metadata(fname)
-        elif ext in ('.mrc', '.rec', '.ali'):
-            meta_data = self.get_mrc_metadata(fname)
-        elif ext in ('.emd',):
-            try:
-                meta_data = self.get_emd_metadata(fname)
-            except ncempy.io.emd.NoEmdDataSets:
-                velox_meta = self.get_velox_metadata(fname)
-                if velox_meta is not None:
-                    meta_data = velox_meta
-                else:
-                    meta_data = {'file name': str(fname), 'error': 'No EMD datasets found'}
-        elif ext in ('.ser',):
-            meta_data = self.get_ser_metadata(fname)
-        elif ext in ('.emi',):
-            meta_data = self.get_emi_metadata(fname)
-        elif ext in ('.img',):
-            meta_data = self.get_img_metadata(fname)
+        meta_data = read_tem_metadata(fname)
 
         txt = f'file name = {fname}\n'
         for k, v in meta_data.items():
@@ -461,6 +561,34 @@ class TemMetadataView(DataBrowserView):
     def is_file_supported(self, fname):
         ext = Path(fname).suffix
         return ext.lower() in ('.dm3', '.dm4', '.mrc', '.ali', '.rec', '.ser', '.emi', '.img', '.emd')
+
+
+def read_tem_metadata(fname):
+    """Read metadata dictionary for a TEM file using TemMetadataView's cached readers."""
+    fname_str = str(fname)
+    ext = Path(fname_str).suffix.lower()
+
+    meta_data = {'file name': fname_str}
+    if ext in ('.dm3', '.dm4'):
+        meta_data = TemMetadataView.get_dm_metadata(fname_str)
+    elif ext in ('.mrc', '.rec', '.ali'):
+        meta_data = TemMetadataView.get_mrc_metadata(fname_str)
+    elif ext in ('.emd',):
+        try:
+            meta_data = TemMetadataView.get_emd_metadata(fname_str)
+        except ncempy.io.emd.NoEmdDataSets:
+            velox_meta = TemMetadataView.get_velox_metadata(fname_str)
+            if velox_meta is not None:
+                meta_data = velox_meta
+            else:
+                meta_data = {'file name': fname_str, 'error': 'No EMD datasets found'}
+    elif ext in ('.ser',):
+        meta_data = TemMetadataView.get_ser_metadata(fname_str)
+    elif ext in ('.emi',):
+        meta_data = TemMetadataView.get_emi_metadata(fname_str)
+    elif ext in ('.img',):
+        meta_data = TemMetadataView.get_img_metadata(fname_str)
+    return dict(meta_data)
 
 
 class TemDataBrowserApp(DataBrowser):
@@ -488,6 +616,29 @@ class TemDataBrowserApp(DataBrowser):
         self.current_view.on_change_data_filename(fname)
 
 
+def parse_mcp_args(argv=None):
+    """Parse TemDataBrowser MCP CLI switches, returning (mcp_args, remaining_argv)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        '--mcp',
+        action='store_true',
+        help='Auto-start the embedded MCP HTTP server on launch',
+    )
+    parser.add_argument(
+        '--mcp-host',
+        default='127.0.0.1',
+        help='Bind host for the MCP HTTP server (default: 127.0.0.1)',
+    )
+    parser.add_argument(
+        '--mcp-port',
+        type=int,
+        default=8000,
+        help='TCP port for the MCP HTTP server (default: 8000)',
+    )
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    return parser.parse_known_args(raw_argv)
+
+
 def parse_cli_args(argv=None):
     """Parse optional positional startup path without clobbering DataBrowser flags."""
     parser = argparse.ArgumentParser(add_help=False)
@@ -507,8 +658,13 @@ def _has_flag(args, flag_name):
 
 
 def create_app(argv=None, qsettings=None):
-    """Create and configure the TemDataBrowser application instance."""
-    cli_args, remaining = parse_cli_args(argv)
+    """Create and configure the TemDataBrowser application, views, and plugins.
+
+    The optional MCPServerPlugIn (when fastmcp is installed) is attached as
+    ``app.mcp_plugin``.
+    """
+    mcp_args, after_mcp = parse_mcp_args(argv)
+    cli_args, remaining = parse_cli_args(after_mcp)
 
     # DataBrowser.__init__ parses sys.argv[1:] directly via argparse
     orig_argv = sys.argv
@@ -521,12 +677,35 @@ def create_app(argv=None, qsettings=None):
     app.ui.setWindowTitle("TemDataBrowser")
 
     # Load views here (last loaded is the first one tried by auto_select_view)
+    app.add_view(ArrayImageView(app))
     app.add_view(TemMetadataView(app))
     app.add_view(imageioView(app))
     app.add_view(TemView(app))
 
     from .fft_plugin import FFTPlugIn
     app.add_plugin(FFTPlugIn(app))
+
+    mcp_plugin = None
+    try:
+        from .mcp_server import FASTMCP_AVAILABLE, MCPServerPlugIn
+
+        if FASTMCP_AVAILABLE:
+            mcp_plugin = MCPServerPlugIn(
+                app,
+                host=mcp_args.mcp_host,
+                port=mcp_args.mcp_port,
+            )
+            app.add_plugin(mcp_plugin)
+            if mcp_args.mcp:
+                mcp_plugin.start_server()
+        elif mcp_args.mcp:
+            raise ImportError(
+                "FastMCP is required for --mcp mode. Install with: pip install 'TemDataBrowser[mcp]'"
+            )
+    except ImportError:
+        if mcp_args.mcp:
+            raise
+    app.mcp_plugin = mcp_plugin
 
     if qsettings is None:
         qsettings = QtCore.QSettings("TemDataBrowser", "TemDataBrowser")
