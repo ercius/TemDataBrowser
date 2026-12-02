@@ -640,16 +640,32 @@ def parse_mcp_args(argv=None):
 
 
 def parse_cli_args(argv=None):
-    """Parse optional positional startup path without clobbering DataBrowser flags."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument(
-        'path',
-        nargs='?',
-        default=None,
-        help='Optional directory to browse or file to open on startup',
-    )
+    """Parse optional positional startup path without consuming values of --flags."""
     raw = sys.argv[1:] if argv is None else list(argv)
-    return parser.parse_known_args(raw)
+    path = None
+    remaining = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == '--':
+            if path is None and i + 1 < len(raw):
+                path = raw[i + 1]
+                remaining.extend(raw[i + 2:])
+            else:
+                remaining.extend(raw[i + 1:])
+            break
+        if tok.startswith('-'):
+            remaining.append(tok)
+            if '=' not in tok and i + 1 < len(raw) and not raw[i + 1].startswith('-'):
+                remaining.append(raw[i + 1])
+                i += 2
+                continue
+        elif path is None:
+            path = tok
+        else:
+            remaining.append(tok)
+        i += 1
+    return argparse.Namespace(path=path), remaining
 
 
 def _has_flag(args, flag_name):
