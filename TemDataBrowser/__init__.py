@@ -33,21 +33,45 @@ pg.setConfigOption('imageAxisOrder', 'row-major')
 _TIMESTAMP_RE = re.compile(r'^\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} ')
 _VALUE_KEY = '_value'
 
+# Mapping from raw pixelUnit strings to (scale_to_axis_unit, axis_unit, reported_unit, enable_si_prefix)
 _SPATIAL_UNIT_SCALES = {
-    'm': (1.0, 'm', 'm'),
-    'mm': (1e-3, 'm', 'mm'),
-    'um': (1e-6, 'm', 'um'),
-    'µm': (1e-6, 'm', 'um'),
-    'μm': (1e-6, 'm', 'um'),
-    '[u_m]': (1e-6, 'm', 'um'),
-    'u_m': (1e-6, 'm', 'um'),
-    'nm': (1e-9, 'm', 'nm'),
-    '[n_m]': (1e-9, 'm', 'nm'),
-    'n_m': (1e-9, 'm', 'nm'),
-    'A': (1e-10, 'm', 'A'),
-    'Ang': (1e-10, 'm', 'A'),
-    'Å': (1e-10, 'm', 'A'),
-    'pm': (1e-12, 'm', 'pm'),
+    'm': (1.0, 'm', 'm', True),
+    'mm': (1e-3, 'm', 'mm', True),
+    'um': (1e-6, 'm', 'um', True),
+    'µm': (1e-6, 'm', 'um', True),
+    'μm': (1e-6, 'm', 'um', True),
+    '[u_m]': (1e-6, 'm', 'um', True),
+    'u_m': (1e-6, 'm', 'um', True),
+    'nm': (1e-9, 'm', 'nm', True),
+    '[n_m]': (1e-9, 'm', 'nm', True),
+    'n_m': (1e-9, 'm', 'nm', True),
+    'A': (1e-10, 'm', 'A', True),
+    'Ang': (1e-10, 'm', 'A', True),
+    'Å': (1e-10, 'm', 'A', True),
+    'pm': (1e-12, 'm', 'pm', True),
+    # Reciprocal-space (diffraction) and angular units
+    '1/nm': (1.0, '1/nm', '1/nm', False),
+    'nm^-1': (1.0, '1/nm', '1/nm', False),
+    '1/n_m': (1.0, '1/nm', '1/nm', False),
+    '[n_m^-1]': (1.0, '1/nm', '1/nm', False),
+    '[1/n_m]': (1.0, '1/nm', '1/nm', False),
+    '1/m': (1e-9, '1/nm', '1/nm', False),
+    'm^-1': (1e-9, '1/nm', '1/nm', False),
+    '1/um': (1.0, '1/µm', '1/µm', False),
+    '1/µm': (1.0, '1/µm', '1/µm', False),
+    '1/μm': (1.0, '1/µm', '1/µm', False),
+    'um^-1': (1.0, '1/µm', '1/µm', False),
+    'µm^-1': (1.0, '1/µm', '1/µm', False),
+    '1/A': (1.0, '1/Å', '1/Å', False),
+    '1/Å': (1.0, '1/Å', '1/Å', False),
+    '1/Ang': (1.0, '1/Å', '1/Å', False),
+    'A^-1': (1.0, '1/Å', '1/Å', False),
+    'Å^-1': (1.0, '1/Å', '1/Å', False),
+    'mrad': (1.0, 'mrad', 'mrad', False),
+    'rad': (1.0, 'rad', 'rad', True),
+    'deg': (1.0, 'deg', 'deg', False),
+    '°': (1.0, 'deg', 'deg', False),
+    'eV': (1.0, 'eV', 'eV', True),
 }
 
 
@@ -71,25 +95,29 @@ def _apply_image_calibration(imview, plt, pixel_size=None, pixel_unit=None, allo
 
     unit_str = str(pixel_unit).strip() if pixel_unit is not None else ''
     if unit_str in _SPATIAL_UNIT_SCALES:
-        unit_scale, axis_unit, reported_unit = _SPATIAL_UNIT_SCALES[unit_str]
+        unit_scale, axis_unit, reported_unit, enable_si_prefix = _SPATIAL_UNIT_SCALES[unit_str]
     elif allow_custom_unit and unit_str:
         unit_scale = 1.0
         axis_unit = unit_str
         reported_unit = unit_str
+        enable_si_prefix = False
     else:
         unit_scale = 1.0
         xscale = 1.0
         yscale = 1.0
         axis_unit = 'pixels'
         reported_unit = 'pixels'
+        enable_si_prefix = False
 
     img = imview.getImageItem()
     tr = QtGui.QTransform()
     img.setTransform(tr.scale(xscale * unit_scale, yscale * unit_scale))
 
     p1_bottom = plt.getAxis('bottom')
+    p1_bottom.enableAutoSIPrefix(enable_si_prefix)
     p1_bottom.setLabel('X', units=axis_unit)
     p1_left = plt.getAxis('left')
+    p1_left.enableAutoSIPrefix(enable_si_prefix)
     p1_left.setLabel('Y', units=axis_unit)
 
     plt.autoRange()
@@ -932,6 +960,9 @@ def create_app(argv=None, qsettings=None):
 
     from .fft_plugin import FFTPlugIn
     app.add_plugin(FFTPlugIn(app))
+
+    from .measure_plugin import MeasurePlugIn
+    app.add_plugin(MeasurePlugIn(app))
 
     mcp_plugin = None
     try:
