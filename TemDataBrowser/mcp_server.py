@@ -180,6 +180,9 @@ def _summarize_view_image(view) -> Dict[str, Any]:
         info["current_slice"] = current_slice
         info["num_slices"] = num_slices
         info["levels"] = _get_levels_list(view)
+    if hasattr(view, "datasets"):
+        info["dataset_index"] = int(getattr(view, "dataset_index", 0))
+        info["datasets"] = _to_json_safe(getattr(view, "datasets", []))
     return info
 
 
@@ -381,6 +384,7 @@ class MCPServerThread(QtCore.QThread):
             view_name: Optional[str] = None,
             update_browse_dir: bool = False,
             bring_to_front: bool = True,
+            dataset_index: int = 0,
         ) -> Dict[str, Any]:
             """Load and display an image or TEM data file from disk in TemDataBrowser.
 
@@ -392,6 +396,7 @@ class MCPServerThread(QtCore.QThread):
                 view_name: Optional explicit viewer name (auto-selected if omitted).
                 update_browse_dir: If True, set the file browser root to the file's directory.
                 bring_to_front: If True, raise the TemDataBrowser window.
+                dataset_index: Zero-based dataset index for multi-dataset files (DM3/4, EMD).
             """
             try:
                 path = Path(file_path).expanduser().resolve()
@@ -408,12 +413,19 @@ class MCPServerThread(QtCore.QThread):
                         )
                     target_view = self.app.views[target_name]
                     reader = getattr(target_view, "read_file", None)
-                    return target_name, reader
+                    supports_dset = hasattr(target_view, "select_dataset")
+                    return target_name, reader, supports_dset
 
-                target_name, reader = await self._on_gui(_resolve_target)
-                loaded_payload = (
-                    await asyncio.to_thread(reader, fname) if reader is not None else None
-                )
+                target_name, reader, supports_dset = await self._on_gui(_resolve_target)
+                if reader is not None:
+                    if supports_dset:
+                        loaded_payload = await asyncio.to_thread(
+                            reader, fname, dataset_num=int(dataset_index)
+                        )
+                    else:
+                        loaded_payload = await asyncio.to_thread(reader, fname)
+                else:
+                    loaded_payload = None
 
                 def _do() -> Dict[str, Any]:
                     target_view = _activate_view(self.app, target_name)
@@ -813,11 +825,15 @@ class MCPServerThread(QtCore.QThread):
                 return {"success": False, "error": str(exc)}
 
         @self.mcp.tool()
-        async def get_metadata(file_path: Optional[str] = None) -> Dict[str, Any]:
+        async def get_metadata(
+            file_path: Optional[str] = None,
+            dataset_index: int = 0,
+        ) -> Dict[str, Any]:
             """Read parsed TEM metadata for a file (defaults to the currently loaded file).
 
             Args:
                 file_path: Optional file path; uses currently loaded data_filename if omitted.
+                dataset_index: Zero-based dataset index for multi-dataset files (DM3/4, EMD).
             """
             try:
                 if file_path is None:
@@ -831,10 +847,13 @@ class MCPServerThread(QtCore.QThread):
                 if not path.is_file():
                     return {"success": False, "error": f"File not found: {path}"}
 
-                meta = await asyncio.to_thread(read_tem_metadata, str(path))
+                meta = await asyncio.to_thread(
+                    read_tem_metadata, str(path), dataset_index=int(dataset_index)
+                )
                 return {
                     "success": True,
                     "file_path": str(path),
+                    "dataset_index": int(dataset_index),
                     "metadata": _to_json_safe(meta),
                 }
             except Exception as exc:

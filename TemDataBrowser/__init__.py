@@ -8,6 +8,7 @@ except PackageNotFoundError:
 
 import argparse
 import functools
+import inspect
 import json
 import re
 import sys
@@ -226,10 +227,87 @@ class _AsyncFileLoader(QtCore.QObject):
             self._on_success(fname, result)
 
 
-def _read_tem_file(fname):
-    """Read and normalize a TEM file in a background thread (no Qt calls)."""
+def _ncempy_read_supports_dataset_num():
+    try:
+        return 'dataset_num' in inspect.signature(ncempy.read).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def list_tem_datasets(fname):
+    """List available datasets in a TEM file without reading full pixel arrays.
+
+    Uses ``ncempy.io.list_datasets`` when available and falls back cleanly on
+    older ``ncempy`` releases.
+    """
+    if hasattr(ncempy.io, 'list_datasets'):
+        return ncempy.io.list_datasets(fname)
+
+    path = Path(fname)
+    suffix = path.suffix.lower()
+    if suffix in ('.dm3', '.dm4'):
+        datasets = []
+        with ncempy.io.dm.fileDM(path, on_memory=False) as f:
+            start = 1 if f.numObjects > 1 else 0
+            for idx, ii in enumerate(range(start, f.numObjects)):
+                sh0 = (int(f.zSize2[ii]), int(f.zSize[ii]), int(f.ySize[ii]), int(f.xSize[ii]))
+                shape = tuple(s for s in sh0 if s > 1) or (int(f.ySize[ii]), int(f.xSize[ii]))
+                tag_name = f.allTags.get(f'.ImageList.{ii + 1}.Name')
+                name = str(tag_name) if tag_name else f'Dataset {idx}'
+                datasets.append({'index': idx, 'name': name, 'shape': shape, 'dtype': None, 'format': 'dm'})
+        return datasets
+    if suffix in ('.emd', '.h5', '.hdf5'):
+        try:
+            datasets = []
+            with ncempy.io.emd.fileEMD(path, readonly=True) as f:
+                for idx, group in enumerate(f.list_emds):
+                    dset = group['data']
+                    datasets.append({
+                        'index': idx,
+                        'name': group.name.split('/')[-1] or f'Dataset {idx}',
+                        'shape': tuple(int(s) for s in dset.shape),
+                        'dtype': str(dset.dtype),
+                        'format': 'emd',
+                    })
+            return datasets
+        except ncempy.io.emd.NoEmdDataSets:
+            if suffix == '.emd':
+                datasets = []
+                with ncempy.io.emdVelox.fileEMDVelox(path) as f:
+                    for idx, group in enumerate(f.list_data):
+                        try:
+                            name = f.parseMetaData(group).get('detectorName') or group.name.split('/')[-1]
+                        except Exception:
+                            name = group.name.split('/')[-1] or f'Dataset {idx}'
+                        dset = group['Data']
+                        raw_shape = tuple(int(s) for s in dset.shape)
+                        shape = tuple(s for s in raw_shape if s > 1) or raw_shape
+                        datasets.append({
+                            'index': idx,
+                            'name': str(name),
+                            'shape': shape,
+                            'dtype': str(dset.dtype),
+                            'format': 'emdVelox',
+                        })
+                return datasets
+    return [{'index': 0, 'name': path.name, 'shape': None, 'dtype': None, 'format': suffix.lstrip('.')}]
+
+
+def _format_dataset_label(entry):
+    idx = entry.get('index', 0)
+    name = entry.get('name') or f'Dataset {idx}'
+    shape = entry.get('shape')
+    if shape:
+        shape_str = '×'.join(str(s) for s in shape)
+        return f'{idx}: {name} ({shape_str})'
+    return f'{idx}: {name}'
+
+
+def _read_tem_file(fname, dataset_num=0):
+    """Read and normalize a TEM file dataset in a background thread (no Qt calls)."""
     is_stemtomo = False
-    if Path(fname).suffix.lower() == '.emd':
+    suffix = Path(fname).suffix.lower()
+    if suffix == '.emd':
         # Check for special STEMTomo7 Berkeley EMD files
         try:
             with ncempy.io.emd.fileEMD(fname) as f0:
@@ -240,25 +318,94 @@ def _read_tem_file(fname):
             # Velox files throw this error, they are not Berkeley EMD files
             is_stemtomo = False
 
-    file = ncempy.read(fname)
+    try:
+        datasets = list_tem_datasets(fname)
+    except Exception:
+        datasets = [{'index': 0, 'name': Path(fname).name, 'shape': None, 'dtype': None, 'format': suffix.lstrip('.')}]
 
-    # Remove singular dimensions
-    data = np.squeeze(file['data'])
+    if _ncempy_read_supports_dataset_num():
+        file = ncempy.read(fname, dataset_num=dataset_num)
+    elif suffix in ('.dm3', '.dm4'):
+        file = ncempy.io.dm.dmReader(fname, dSetNum=dataset_num)
+    else:
+        file = ncempy.read(fname, dsetNum=dataset_num)
+
+    # Remove singular dimensions (tracking surviving axes for pixelSize/pixelUnit/pixelName)
+    raw_data = np.asarray(file['data'])
+    raw_shape = raw_data.shape
+    kept_axes = [i for i, s in enumerate(raw_shape) if s != 1]
+    data = np.squeeze(raw_data)
+
+    pixel_sizes = list(file.get('pixelSize', []))
+    pixel_units = list(file.get('pixelUnit', []))
+    pixel_names = list(file.get('pixelName', []))
+
+    if len(pixel_sizes) == len(raw_shape) and len(kept_axes) == data.ndim:
+        pixel_sizes = [pixel_sizes[i] for i in kept_axes]
+    if len(pixel_units) == len(raw_shape) and len(kept_axes) == data.ndim:
+        pixel_units = [pixel_units[i] for i in kept_axes]
+    if len(pixel_names) == len(raw_shape) and len(kept_axes) == data.ndim:
+        pixel_names = [pixel_names[i] for i in kept_axes]
 
     # Test for > 3D data and reduce if possible
     if data.ndim == 4 and is_stemtomo:
         print('Warning: only showing 1 image per tilt angle for STEMTomo7 data.')
         data = data[:, 0, :, :]
+        if len(pixel_sizes) == 4:
+            pixel_sizes = [pixel_sizes[0], pixel_sizes[2], pixel_sizes[3]]
+        if len(pixel_units) == 4:
+            pixel_units = [pixel_units[0], pixel_units[2], pixel_units[3]]
+        if len(pixel_names) == 4:
+            pixel_names = [pixel_names[0], pixel_names[2], pixel_names[3]]
     elif data.ndim == 4:
         print(f'Warning: Reducing {data.ndim}-D data to 3-D.')
         data = data[0, :, :, :]
+        if len(pixel_sizes) == 4:
+            pixel_sizes = pixel_sizes[1:]
+        if len(pixel_units) == 4:
+            pixel_units = pixel_units[1:]
+        if len(pixel_names) == 4:
+            pixel_names = pixel_names[1:]
     elif data.ndim > 4:
         print(f'{data.ndim}-D data files are not supported.')
 
-    xscale = float(file['pixelSize'][-2])
-    yscale = float(file['pixelSize'][-1])
-    pixel_unit = file['pixelUnit'][-1]
-    return data, xscale, yscale, pixel_unit
+    # Move trailing stack axis (e.g. (X, Y, Focus) or (H, H, N) Velox/Berkeley series)
+    # to axis 0 so PyQtGraph ImageView displays (N, Y, X) slices with proper X/Y calibration.
+    if data.ndim == 3:
+        stack_last = False
+        if len(pixel_names) == 3:
+            names_lower = [str(n).strip().lower() for n in pixel_names]
+            if (
+                names_lower[0] in ('x', 'y')
+                and names_lower[1] in ('x', 'y')
+                and names_lower[2] not in ('x', 'y')
+            ):
+                stack_last = True
+        elif (
+            data.shape[0] == data.shape[1]
+            and data.shape[2] != data.shape[0]
+            and (
+                len(pixel_sizes) == 2
+                or (
+                    len(pixel_sizes) == 3
+                    and np.isclose(float(pixel_sizes[0]), float(pixel_sizes[1]))
+                    and not np.isclose(float(pixel_sizes[1]), float(pixel_sizes[2]))
+                )
+            )
+        ):
+            stack_last = True
+
+        if stack_last:
+            data = np.moveaxis(data, 2, 0)
+            if len(pixel_sizes) == 3:
+                pixel_sizes = [pixel_sizes[2], pixel_sizes[0], pixel_sizes[1]]
+            if len(pixel_units) == 3:
+                pixel_units = [pixel_units[2], pixel_units[0], pixel_units[1]]
+
+    xscale = float(pixel_sizes[-2]) if len(pixel_sizes) >= 2 else 1.0
+    yscale = float(pixel_sizes[-1]) if len(pixel_sizes) >= 1 else 1.0
+    pixel_unit = pixel_units[-1] if pixel_units else 'pixels'
+    return data, xscale, yscale, pixel_unit, int(dataset_num), datasets
 
 
 class imageioView(DataBrowserView):
@@ -333,6 +480,9 @@ class TemView(DataBrowserView):
         self.data = None
         self.pixel_size = None
         self.pixel_unit = None
+        self.datasets = []
+        self.dataset_index = 0
+        self._current_fname = None
         self._loader = _AsyncFileLoader(
             self._on_load_success,
             self._on_load_error,
@@ -345,10 +495,32 @@ class TemView(DataBrowserView):
         """ create the GUI and viewer settings, runs once at program start up
             self.ui should be a QWidget of some sort, here we use a pyqtgraph ImageView
         """
+        self.ui = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(self.ui)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setContentsMargins(4, 2, 4, 2)
+        self.dataset_label = QtWidgets.QLabel('Dataset:')
+        self.dataset_combo = QtWidgets.QComboBox()
+        self.dataset_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.MinimumExpanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.dataset_combo.setEnabled(False)
+        self.dataset_count_label = QtWidgets.QLabel('0 / 0')
+        self.dataset_combo.currentIndexChanged.connect(self._on_dataset_combo_changed)
+        bar.addWidget(self.dataset_label)
+        bar.addWidget(self.dataset_combo, stretch=1)
+        bar.addWidget(self.dataset_count_label)
+        layout.addLayout(bar)
+
         self.plt = pg.PlotItem(labels={'bottom': ('X', ''), 'left': ('Y', '')})
-        self.ui = self.imview = pg.ImageView(view=self.plt)
+        self.imview = pg.ImageView(view=self.plt)
         self.imview.ui.roiBtn.hide()
         self.imview.ui.menuBtn.hide()
+        layout.addWidget(self.imview, stretch=1)
 
     def is_file_supported(self, fname):
         """ Tells the DataBrowser whether this plug-in would likely be able
@@ -361,8 +533,48 @@ class TemView(DataBrowserView):
     def on_change_data_filename(self, fname):
         """ A new file has been selected by the user, load asynchronously and display it """
         print(f'Loading {fname}...')
+        self._current_fname = str(fname)
         self.databrowser.ui.statusbar.showMessage(f'Loading {Path(fname).name}...')
-        self._loader.load(fname, self.read_file)
+        self._loader.load(fname, lambda f: self.read_file(f, dataset_num=0))
+
+    def select_dataset(self, dataset_num: int):
+        """Load a specific dataset index from the currently open file asynchronously."""
+        if not self._current_fname:
+            return
+        idx = int(dataset_num)
+        self.databrowser.ui.statusbar.showMessage(
+            f'Loading dataset {idx} of {Path(self._current_fname).name}...'
+        )
+        self._loader.load(
+            self._current_fname,
+            lambda f, d=idx: self.read_file(f, dataset_num=d),
+        )
+
+    def _on_dataset_combo_changed(self, idx: int):
+        if idx < 0 or not self._current_fname or idx == self.dataset_index:
+            return
+        self.select_dataset(idx)
+
+    def _update_dataset_selector(self, datasets, active_index: int):
+        self.datasets = list(datasets) if datasets else []
+        self.dataset_index = int(active_index)
+        if not hasattr(self, 'dataset_combo'):
+            return
+        self.dataset_combo.blockSignals(True)
+        try:
+            self.dataset_combo.clear()
+            for entry in self.datasets:
+                self.dataset_combo.addItem(_format_dataset_label(entry), entry.get('index', 0))
+            if 0 <= active_index < self.dataset_combo.count():
+                self.dataset_combo.setCurrentIndex(active_index)
+            self.dataset_combo.setEnabled(len(self.datasets) > 1)
+        finally:
+            self.dataset_combo.blockSignals(False)
+        total = len(self.datasets)
+        if total > 0:
+            self.dataset_count_label.setText(f'{active_index + 1} / {total}')
+        else:
+            self.dataset_count_label.setText('0 / 0')
 
     def apply_loaded_data(self, fname, payload):
         """Apply already-read TEM payload on the GUI thread (cancels pending async loads)."""
@@ -370,8 +582,16 @@ class TemView(DataBrowserView):
         self._on_load_success(fname, payload)
 
     def _on_load_success(self, fname, payload):
-        data, xscale, yscale, raw_unit = payload
+        if len(payload) == 6:
+            data, xscale, yscale, raw_unit, dataset_num, datasets = payload
+        else:
+            data, xscale, yscale, raw_unit = payload
+            dataset_num = 0
+            datasets = [{'index': 0, 'name': Path(fname).name, 'shape': tuple(data.shape), 'dtype': str(data.dtype), 'format': Path(fname).suffix.lstrip('.')}]
+
+        self._current_fname = str(fname)
         self.data = data
+        self._update_dataset_selector(datasets, dataset_num)
         self.imview.setImage(self.data)
         self.pixel_size, self.pixel_unit = _apply_image_calibration(
             self.imview,
@@ -462,10 +682,10 @@ class TemMetadataView(DataBrowserView):
 
     @staticmethod
     @functools.lru_cache(maxsize=10, typed=False)
-    def get_dm_metadata(fname):
+    def get_dm_metadata(fname, index=0):
         """ Reads important metadata from DM files"""
         with ncempy.io.dm.fileDM(fname) as f:
-            meta_data = f.getMetadata(index=0)
+            meta_data = f.getMetadata(index=index)
 
         return meta_data
 
@@ -498,20 +718,20 @@ class TemMetadataView(DataBrowserView):
 
     @staticmethod
     @functools.lru_cache(maxsize=10, typed=False)
-    def get_emd_metadata(path):
+    def get_emd_metadata(path, index=0):
         """ Reads important metadata from EMD Berkeley files."""
         with ncempy.io.emd.fileEMD(path) as f:
-            meta_data = f.getMetadata(0)  # 0 = index into f.list_data
+            meta_data = f.getMetadata(index)
         return meta_data
 
     @staticmethod
     @functools.lru_cache(maxsize=10, typed=False)
-    def get_velox_metadata(path):
+    def get_velox_metadata(path, index=0):
         """ Reads important metadata from Velox EMD files."""
         with ncempy.io.emdVelox.fileEMDVelox(path) as f:
             if f.list_data is None:
                 return None
-            meta_data = f.getMetadata(0)  # 0 = index into f.list_data
+            meta_data = f.getMetadata(index)
         return meta_data
 
     @staticmethod
@@ -563,21 +783,21 @@ class TemMetadataView(DataBrowserView):
         return ext.lower() in ('.dm3', '.dm4', '.mrc', '.ali', '.rec', '.ser', '.emi', '.img', '.emd')
 
 
-def read_tem_metadata(fname):
+def read_tem_metadata(fname, dataset_index=0):
     """Read metadata dictionary for a TEM file using TemMetadataView's cached readers."""
     fname_str = str(fname)
     ext = Path(fname_str).suffix.lower()
 
     meta_data = {'file name': fname_str}
     if ext in ('.dm3', '.dm4'):
-        meta_data = TemMetadataView.get_dm_metadata(fname_str)
+        meta_data = TemMetadataView.get_dm_metadata(fname_str, index=dataset_index)
     elif ext in ('.mrc', '.rec', '.ali'):
         meta_data = TemMetadataView.get_mrc_metadata(fname_str)
     elif ext in ('.emd',):
         try:
-            meta_data = TemMetadataView.get_emd_metadata(fname_str)
+            meta_data = TemMetadataView.get_emd_metadata(fname_str, index=dataset_index)
         except ncempy.io.emd.NoEmdDataSets:
-            velox_meta = TemMetadataView.get_velox_metadata(fname_str)
+            velox_meta = TemMetadataView.get_velox_metadata(fname_str, index=dataset_index)
             if velox_meta is not None:
                 meta_data = velox_meta
             else:
