@@ -551,6 +551,8 @@ class TemView(DataBrowserView):
         )
 
     def _on_dataset_combo_changed(self, idx: int):
+        if hasattr(self, 'dataset_combo'):
+            self.dataset_combo.hidePopup()
         if idx < 0 or not self._current_fname or idx == self.dataset_index:
             return
         self.select_dataset(idx)
@@ -560,11 +562,21 @@ class TemView(DataBrowserView):
         self.dataset_index = int(active_index)
         if not hasattr(self, 'dataset_combo'):
             return
+        new_items = [
+            (_format_dataset_label(entry), entry.get('index', 0))
+            for entry in self.datasets
+        ]
+        existing_items = [
+            (self.dataset_combo.itemText(i), self.dataset_combo.itemData(i))
+            for i in range(self.dataset_combo.count())
+        ]
         self.dataset_combo.blockSignals(True)
         try:
-            self.dataset_combo.clear()
-            for entry in self.datasets:
-                self.dataset_combo.addItem(_format_dataset_label(entry), entry.get('index', 0))
+            if new_items != existing_items:
+                self.dataset_combo.hidePopup()
+                self.dataset_combo.clear()
+                for label, idx in new_items:
+                    self.dataset_combo.addItem(label, idx)
             if 0 <= active_index < self.dataset_combo.count():
                 self.dataset_combo.setCurrentIndex(active_index)
             self.dataset_combo.setEnabled(len(self.datasets) > 1)
