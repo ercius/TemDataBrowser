@@ -25,8 +25,8 @@ dependencies = [
     "numpy",
     "pyqtgraph",
     "qtpy",
-    "ScopeFoundry>=1.5,!=2.3.0",
-    "ncempy>=1.15",
+    "ScopeFoundry>=2.4.0",
+    "ncempy>=1.18",
     "scipy",
     "imageio>2.17",
 ]
